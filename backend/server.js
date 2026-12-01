@@ -9,6 +9,14 @@ const { Server } = require('socket.io');
 const { getPool, sql } = require('./config/db');
 const { authenticateToken, authorizeRoles, requireRole } = require('./middleware/auth');
 
+const crypto = require('crypto');
+const rateLimit = require('express-rate-limit');
+const { OAuth2Client } = require('google-auth-library');
+const { sendOtpEmail, verifySmtpConnection } = require('./services/emailService');
+
+const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 if (!process.env.JWT_SECRET || Buffer.byteLength(process.env.JWT_SECRET) < 32) {
   throw new Error('JWT_SECRET must be set to a random value of at least 32 bytes.');
 }
@@ -81,6 +89,7 @@ function publicUser(user) {
     UserID: user.UserID,
     FullName: user.FullName,
     Username: user.Username,
+    Email: user.Email || null,
     Role: user.Role,
     BranchID: user.BranchID,
     DeliveryArea: user.DeliveryArea,
@@ -133,7 +142,7 @@ async function loadUser(userId, executor) {
   const result = await new sql.Request(executor)
     .input('userId', sql.Int, userId)
     .query(`
-      SELECT UserID, FullName, Username, Role, BranchID, DeliveryArea, Phone, IsActive
+      SELECT UserID, FullName, Username, Email, Role, BranchID, DeliveryArea, Phone, IsActive
       FROM dbo.Users
       WHERE UserID = @userId
     `);
@@ -250,15 +259,113 @@ app.get('/api/health', asyncRoute(async (_req, res) => {
   res.json({ status: 'ok', databaseConnected: true, databaseName: result.recordset[0].databaseName });
 }));
 
+const otpLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 3,
+  message: { error: 'Bạn gửi yêu cầu quá nhanh. Vui lòng thử lại sau 1 phút.' },
+});
+
+async function verifyAndConsumeOtp(transaction, email, otpCode, purpose) {
+  const result = await new sql.Request(transaction)
+    .input('email', sql.NVarChar(150), email)
+    .input('purpose', sql.NVarChar(20), purpose)
+    .query(`
+      SELECT TOP (1) OtpID, OtpHash, ExpiresAt, Attempts
+      FROM dbo.OtpVerifications WITH (UPDLOCK, ROWLOCK)
+      WHERE Email = @email AND Purpose = @purpose AND IsUsed = 0
+      ORDER BY CreatedAt DESC
+    `);
+
+  const record = result.recordset[0];
+  if (!record) throw new HttpError(400, 'Vui lòng yêu cầu gửi mã xác nhận trước.');
+  if (new Date(record.ExpiresAt) < new Date()) {
+    throw new HttpError(400, 'Mã xác nhận đã hết hạn. Vui lòng lấy mã mới.');
+  }
+  if (record.Attempts >= 5) {
+    throw new HttpError(429, 'Bạn đã nhập sai mã quá 5 lần. Vui lòng lấy mã mới.');
+  }
+
+  const isMatch = await bcrypt.compare(String(otpCode).trim(), record.OtpHash);
+  if (!isMatch) {
+    await new sql.Request(transaction)
+      .input('otpId', sql.Int, record.OtpID)
+      .query('UPDATE dbo.OtpVerifications SET Attempts = Attempts + 1 WHERE OtpID = @otpId');
+    throw new HttpError(400, 'Mã xác nhận không chính xác.');
+  }
+
+  await new sql.Request(transaction)
+    .input('otpId', sql.Int, record.OtpID)
+    .query('UPDATE dbo.OtpVerifications SET IsUsed = 1 WHERE OtpID = @otpId');
+}
+
+app.post('/api/auth/send-otp', otpLimiter, asyncRoute(async (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const purpose = req.body?.purpose;
+
+  if (!emailPattern.test(email)) throw new HttpError(400, 'Địa chỉ email không hợp lệ.');
+  if (!['REGISTER', 'RESET_PASSWORD'].includes(purpose)) {
+    throw new HttpError(400, 'Mục đích xác thực không hợp lệ.');
+  }
+
+  const pool = await getPool();
+  const userCheck = await pool.request()
+    .input('email', sql.NVarChar(150), email)
+    .query('SELECT UserID, IsActive FROM dbo.Users WHERE Email = @email');
+
+  if (purpose === 'REGISTER' && userCheck.recordset.length > 0) {
+    throw new HttpError(409, 'Email này đã được đăng ký tài khoản.');
+  }
+  if (purpose === 'RESET_PASSWORD') {
+    if (!userCheck.recordset.length) throw new HttpError(404, 'Không tìm thấy tài khoản gắn với email này.');
+    if (!userCheck.recordset[0].IsActive) throw new HttpError(403, 'Tài khoản đã bị khóa.');
+  }
+
+  const otpCode = String(crypto.randomInt(100000, 999999));
+  const otpHash = await bcrypt.hash(otpCode, 10);
+  const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+
+  await pool.request()
+    .input('email', sql.NVarChar(150), email)
+    .input('otpHash', sql.NVarChar(100), otpHash)
+    .input('purpose', sql.NVarChar(20), purpose)
+    .input('expiresAt', sql.DateTime2, expiresAt)
+    .query(`
+      UPDATE dbo.OtpVerifications SET IsUsed = 1 WHERE Email = @email AND Purpose = @purpose AND IsUsed = 0;
+      INSERT INTO dbo.OtpVerifications (Email, OtpHash, Purpose, ExpiresAt)
+      VALUES (@email, @otpHash, @purpose, @expiresAt);
+    `);
+
+  try {
+    await sendOtpEmail(email, otpCode, purpose);
+  } catch (mailError) {
+    console.error('Lỗi gửi OTP:', mailError);
+    await pool.request()
+      .input('email', sql.NVarChar(150), email)
+      .input('purpose', sql.NVarChar(20), purpose)
+      .query('UPDATE dbo.OtpVerifications SET IsUsed = 1 WHERE Email = @email AND Purpose = @purpose AND IsUsed = 0');
+    throw new HttpError(502, 'Không thể gửi email xác nhận lúc này. Vui lòng kiểm tra cấu hình SMTP.');
+  }
+
+  res.json({ message: 'Đã gửi mã xác nhận 6 số đến email của bạn.' });
+}));
+
 app.post('/api/auth/register', asyncRoute(async (req, res) => {
   const body = req.body || {};
   const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
   const username = typeof body.username === 'string' ? body.username.trim() : '';
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const otpCode = body.otpCode;
   const password = typeof body.password === 'string' ? body.password : '';
   const phone = typeof body.phone === 'string' ? body.phone.trim() : null;
 
   if (fullName.length < 2 || fullName.length > 120 || username.length < 3 || username.length > 80) {
     throw new HttpError(400, 'Họ tên phải từ 2-120 ký tự và tên đăng nhập từ 3-80 ký tự.');
+  }
+  if (!emailPattern.test(email)) {
+    throw new HttpError(400, 'Địa chỉ email không hợp lệ.');
+  }
+  if (!otpCode) {
+    throw new HttpError(400, 'Vui lòng nhập mã xác nhận OTP đã gửi về email.');
   }
   if (!passwordPattern.test(password)) {
     throw new HttpError(400, 'Mật khẩu cần ít nhất 8 ký tự, gồm chữ hoa, chữ số và ký tự đặc biệt (@$!%*?&).');
@@ -271,24 +378,128 @@ app.post('/api/auth/register', asyncRoute(async (req, res) => {
   }
 
   const pool = await getPool();
-  const existing = await pool.request()
-    .input('username', sql.NVarChar(80), username)
-    .query('SELECT UserID FROM dbo.Users WHERE Username = @username');
-  if (existing.recordset.length) throw new HttpError(409, 'Tên đăng nhập đã được sử dụng.');
+  const createdUser = await inTransaction(pool, async (transaction) => {
+    const existing = await new sql.Request(transaction)
+      .input('username', sql.NVarChar(80), username)
+      .input('email', sql.NVarChar(150), email)
+      .query('SELECT UserID FROM dbo.Users WHERE Username = @username OR Email = @email');
+    if (existing.recordset.length) {
+      throw new HttpError(409, 'Tên đăng nhập hoặc email đã được sử dụng.');
+    }
 
-  const passwordHash = await bcrypt.hash(password, 12);
-  const result = await pool.request()
-    .input('fullName', sql.NVarChar(120), fullName)
-    .input('username', sql.NVarChar(80), username)
-    .input('passwordHash', sql.NVarChar(100), passwordHash)
-    .input('phone', sql.NVarChar(30), phone || null)
-    .query(`
-      INSERT INTO dbo.Users (FullName, Username, PasswordHash, Role, Phone)
-      OUTPUT INSERTED.UserID, INSERTED.FullName, INSERTED.Username, INSERTED.Role,
-        INSERTED.BranchID, INSERTED.DeliveryArea, INSERTED.Phone, INSERTED.IsActive
-      VALUES (@fullName, @username, @passwordHash, N'CUSTOMER', @phone)
-    `);
-  res.status(201).json({ user: publicUser(result.recordset[0]) });
+    await verifyAndConsumeOtp(transaction, email, otpCode, 'REGISTER');
+
+    const passwordHash = await bcrypt.hash(password, 12);
+    const result = await new sql.Request(transaction)
+      .input('fullName', sql.NVarChar(120), fullName)
+      .input('username', sql.NVarChar(80), username)
+      .input('email', sql.NVarChar(150), email)
+      .input('passwordHash', sql.NVarChar(100), passwordHash)
+      .input('phone', sql.NVarChar(30), phone || null)
+      .query(`
+        INSERT INTO dbo.Users (FullName, Username, Email, PasswordHash, Role, Phone)
+        OUTPUT INSERTED.UserID, INSERTED.FullName, INSERTED.Username, INSERTED.Email, INSERTED.Role,
+          INSERTED.BranchID, INSERTED.DeliveryArea, INSERTED.Phone, INSERTED.IsActive
+        VALUES (@fullName, @username, @email, @passwordHash, N'CUSTOMER', @phone)
+      `);
+    return result.recordset[0];
+  });
+
+  res.status(201).json({ user: publicUser(createdUser) });
+}));
+
+app.post('/api/auth/reset-password', asyncRoute(async (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const otpCode = req.body?.otpCode;
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+  if (!emailPattern.test(email) || !otpCode) {
+    throw new HttpError(400, 'Vui lòng nhập đầy đủ email và mã OTP.');
+  }
+  if (!passwordPattern.test(newPassword)) {
+    throw new HttpError(400, 'Mật khẩu mới cần ít nhất 8 ký tự, gồm chữ hoa, chữ số và ký tự đặc biệt (@$!%*?&).');
+  }
+
+  const pool = await getPool();
+  await inTransaction(pool, async (transaction) => {
+    await verifyAndConsumeOtp(transaction, email, otpCode, 'RESET_PASSWORD');
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    const updated = await new sql.Request(transaction)
+      .input('email', sql.NVarChar(150), email)
+      .input('passwordHash', sql.NVarChar(100), passwordHash)
+      .query('UPDATE dbo.Users SET PasswordHash = @passwordHash WHERE Email = @email AND IsActive = 1');
+
+    if (!updated.rowsAffected[0]) {
+      throw new HttpError(404, 'Không thể cập nhật mật khẩu cho tài khoản này.');
+    }
+  });
+
+  res.json({ message: 'Đặt lại mật khẩu thành công. Bạn có thể đăng nhập bằng mật khẩu mới.' });
+}));
+
+app.post('/api/auth/google', asyncRoute(async (req, res) => {
+  const credential = req.body?.credential;
+  if (!credential || typeof credential !== 'string') {
+    throw new HttpError(400, 'Thiếu mã xác thực từ Google.');
+  }
+
+  let payload;
+  try {
+    const ticket = await googleClient.verifyIdToken({
+      idToken: credential,
+      audience: process.env.GOOGLE_CLIENT_ID,
+    });
+    payload = ticket.getPayload();
+  } catch {
+    throw new HttpError(401, 'Xác thực Google thất bại hoặc phiên đã hết hạn.');
+  }
+
+  const googleId = payload.sub;
+  const email = (payload.email || '').toLowerCase();
+  const fullName = (payload.name || email.split('@')[0] || 'Khách hàng Google').slice(0, 120);
+
+  const pool = await getPool();
+  const user = await inTransaction(pool, async (transaction) => {
+    const existing = await new sql.Request(transaction)
+      .input('googleId', sql.NVarChar(100), googleId)
+      .input('email', sql.NVarChar(150), email)
+      .query(`
+        SELECT UserID, FullName, Username, Email, Role, BranchID, DeliveryArea, Phone, IsActive, GoogleID
+        FROM dbo.Users WITH (UPDLOCK, HOLDLOCK)
+        WHERE GoogleID = @googleId OR Email = @email
+      `);
+
+    if (existing.recordset.length > 0) {
+      const found = existing.recordset[0];
+      if (!found.IsActive) throw new HttpError(403, 'Tài khoản đã bị khóa. Vui lòng liên hệ Chủ doanh nghiệp.');
+      if (!found.GoogleID) {
+        await new sql.Request(transaction)
+          .input('userId', sql.Int, found.UserID)
+          .input('googleId', sql.NVarChar(100), googleId)
+          .query('UPDATE dbo.Users SET GoogleID = @googleId WHERE UserID = @userId');
+      }
+      return found;
+    }
+
+    const randomPasswordHash = await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 10);
+    const username = `gg_${googleId.slice(-12)}`;
+    const inserted = await new sql.Request(transaction)
+      .input('fullName', sql.NVarChar(120), fullName)
+      .input('username', sql.NVarChar(80), username)
+      .input('email', sql.NVarChar(150), email)
+      .input('passwordHash', sql.NVarChar(100), randomPasswordHash)
+      .input('authProvider', sql.NVarChar(20), 'GOOGLE')
+      .input('googleId', sql.NVarChar(100), googleId)
+      .query(`
+        INSERT INTO dbo.Users (FullName, Username, Email, PasswordHash, Role, AuthProvider, GoogleID)
+        OUTPUT INSERTED.UserID, INSERTED.FullName, INSERTED.Username, INSERTED.Email,
+               INSERTED.Role, INSERTED.BranchID, INSERTED.DeliveryArea, INSERTED.Phone, INSERTED.IsActive
+        VALUES (@fullName, @username, @email, @passwordHash, N'CUSTOMER', @authProvider, @googleId)
+      `);
+    return inserted.recordset[0];
+  });
+
+  res.json({ token: createToken(user), user: publicUser(user) });
 }));
 
 app.post('/api/auth/login', asyncRoute(async (req, res) => {
@@ -301,7 +512,7 @@ app.post('/api/auth/login', asyncRoute(async (req, res) => {
   const result = await pool.request()
     .input('username', sql.NVarChar(80), username)
     .query(`
-      SELECT UserID, FullName, Username, PasswordHash, Role, BranchID, DeliveryArea, Phone, IsActive
+      SELECT UserID, FullName, Username, Email, PasswordHash, Role, BranchID, DeliveryArea, Phone, IsActive
       FROM dbo.Users
       WHERE Username = @username
     `);
@@ -668,6 +879,118 @@ app.get('/api/menu', authenticateToken, authorizeRoles('CUSTOMER', 'MANAGER', 'C
     `),
   ]);
   res.json({ categories: categories.recordset, products: products.recordset });
+}));
+
+const assistantLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 15,
+  message: { error: 'Bạn đang hỏi trợ lý quá nhanh, vui lòng đợi vài giây.' },
+});
+
+app.post('/api/customer/assistant/recommendations', authenticateToken, authorizeRoles('CUSTOMER'), assistantLimiter, asyncRoute(async (req, res) => {
+  const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+  const history = Array.isArray(req.body?.history) ? req.body.history.slice(-6) : [];
+  if (!message || message.length > 500) {
+    throw new HttpError(400, 'Nội dung câu hỏi phải từ 1 đến 500 ký tự.');
+  }
+
+  const pool = await getPool();
+  const menuResult = await pool.request().query(`
+    SELECT p.ProductID, p.ProductName, p.Price, p.ImageUrl, c.CategoryName,
+           p.Description, p.Ingredients, p.DietaryTag, p.SpiceLevel, p.Allergens
+    FROM dbo.Products p
+    JOIN dbo.Categories c ON c.CategoryID = p.CategoryID
+    WHERE p.IsAvailable = 1
+  `);
+  const menuItems = menuResult.recordset;
+  const menuMap = new Map(menuItems.map((item) => [item.ProductID, item]));
+
+  const systemPrompt = `
+Bạn là trợ lý tư vấn thực đơn của hệ thống đặt món SMART FOOD.
+Chỉ được phép gợi ý các món có trong danh sách MENU_JSON dưới đây.
+Quy tắc bắt buộc:
+1. Nếu khách hỏi về dị ứng hoặc thành phần mà trường "Allergens" hoặc "Ingredients" của món là null, phải nói rõ "chưa có dữ liệu thành phần xác thực từ bếp", KHÔNG tự khẳng định món an toàn.
+2. Không tự đặt hàng, không bịa giá hoặc món ngoài MENU_JSON.
+3. Trả về DUY NHẤT một JSON hợp lệ theo định dạng:
+{
+  "reply": "Câu trả lời thân thiện bằng tiếng Việt",
+  "followUpQuestion": "1 câu hỏi ngắn để làm rõ khẩu vị/ngân sách nếu cần (hoặc chuỗi rỗng)",
+  "recommendations": [
+    { "productId": 1, "reason": "Lý do ngắn gọn phù hợp yêu cầu" }
+  ]
+}
+MENU_JSON: ${JSON.stringify(menuItems)}
+  `.trim();
+
+  let aiData = null;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 9000);
+
+  try {
+    if (!process.env.GEMINI_API_KEY) throw new Error('Missing GEMINI_API_KEY');
+
+    const contents = [
+      ...history.map((h) => ({
+        role: h.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: String(h.text || '').slice(0, 400) }],
+      })),
+      { role: 'user', parts: [{ text: message }] },
+    ];
+
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents,
+          generationConfig: { responseMimeType: 'application/json', temperature: 0.4 },
+        }),
+      }
+    );
+
+    if (!response.ok) throw new Error(`AI HTTP ${response.status}`);
+    const raw = await response.json();
+    const text = raw?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+    aiData = JSON.parse(text);
+  } catch {
+    const fallbackItems = menuItems.slice(0, 3).map((item) => ({
+      productId: item.ProductID,
+      reason: `Món phổ biến thuộc nhóm ${item.CategoryName}`,
+    }));
+    aiData = {
+      reply: 'Trợ lý AI đang bận, dưới đây là một số món nổi bật hiện có trong thực đơn để bạn tham khảo:',
+      followUpQuestion: 'Bạn muốn lọc theo món ăn hay đồ uống?',
+      recommendations: fallbackItems,
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  const verifiedRecommendations = (Array.isArray(aiData.recommendations) ? aiData.recommendations : [])
+    .map((rec) => {
+      const dbProduct = menuMap.get(Number(rec.productId));
+      if (!dbProduct) return null;
+      return {
+        ProductID: dbProduct.ProductID,
+        ProductName: dbProduct.ProductName,
+        Price: dbProduct.Price,
+        ImageUrl: dbProduct.ImageUrl,
+        CategoryName: dbProduct.CategoryName,
+        Allergens: dbProduct.Allergens,
+        reason: typeof rec.reason === 'string' ? rec.reason : '',
+      };
+    })
+    .filter(Boolean)
+    .slice(0, 5);
+
+  res.json({
+    reply: typeof aiData.reply === 'string' ? aiData.reply : 'Mình đã tìm được vài gợi ý cho bạn:',
+    followUpQuestion: typeof aiData.followUpQuestion === 'string' ? aiData.followUpQuestion : '',
+    recommendations: verifiedRecommendations,
+  });
 }));
 
 app.get('/api/customer/orders', authenticateToken, authorizeRoles('CUSTOMER'), asyncRoute(async (req, res) => {
@@ -1144,6 +1467,7 @@ const port = Number(process.env.PORT || 5000);
 if (require.main === module) {
   server.listen(port, () => {
     console.log(`POS API listening on http://localhost:${port}`);
+    verifySmtpConnection();
   });
 }
 

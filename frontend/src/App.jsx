@@ -5,6 +5,7 @@ import ProtectedRoute from './auth/ProtectedRoute';
 import { rolePaths } from './constants';
 import ChefPage from './pages/ChefPage';
 import CustomerPage from './pages/CustomerPage';
+import ForgotPasswordPage from './pages/ForgotPasswordPage';
 import LoginPage from './pages/LoginPage';
 import ManagerPage from './pages/ManagerPage';
 import RegisterPage from './pages/RegisterPage';
@@ -31,6 +32,7 @@ function AppRoutes() {
       <Route path="/" element={<HomeRedirect />} />
       <Route path="/login" element={<PublicRoute><LoginPage /></PublicRoute>} />
       <Route path="/register" element={<PublicRoute><RegisterPage /></PublicRoute>} />
+      <Route path="/forgot-password" element={<PublicRoute><ForgotPasswordPage /></PublicRoute>} />
       <Route path="/owner" element={
         <ProtectedRoute roles={['OWNER']}>
           <Suspense fallback={<div className="p-10 text-center text-slate-500">Đang tải trang điều hành...</div>}>

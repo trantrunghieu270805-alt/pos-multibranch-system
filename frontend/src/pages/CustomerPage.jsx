@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react
 import { Minus, PackageCheck, Plus, ShoppingBag } from 'lucide-react';
 import { useAuth } from '../auth/AuthContext';
 import RoleLayout from '../components/RoleLayout';
+import FoodAssistantWidget from '../components/FoodAssistantWidget';
 import { api, socket } from '../services/api';
 import { deliveryAreas } from '../constants';
 
@@ -327,6 +328,7 @@ function CustomerPage() {
           </form>
         </aside>
       </section>
+      <FoodAssistantWidget onAddToCart={addProduct} />
     </RoleLayout>
   );
 }

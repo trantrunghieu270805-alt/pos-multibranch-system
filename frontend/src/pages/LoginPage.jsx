@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { GoogleLogin } from '@react-oauth/google';
 import { useAuth } from '../auth/AuthContext';
 import { rolePaths } from '../constants';
 
@@ -12,7 +13,7 @@ const demoAccounts = [
 ];
 
 function LoginPage() {
-  const { login, user, loading: authLoading } = useAuth();
+  const { login, loginWithGoogle, user, loading: authLoading } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
   const [username, setUsername] = useState('');
@@ -32,6 +33,20 @@ function LoginPage() {
       navigate(requestedPath || rolePaths[signedInUser.Role] || '/', { replace: true });
     } catch (requestError) {
       setError(requestError.response?.data?.error || 'Không thể đăng nhập. Hãy thử lại.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleGoogleSuccess = async (credentialResponse) => {
+    setError('');
+    setSubmitting(true);
+    try {
+      const signedInUser = await loginWithGoogle(credentialResponse.credential);
+      const requestedPath = location.state?.from?.pathname;
+      navigate(requestedPath || rolePaths[signedInUser.Role] || '/', { replace: true });
+    } catch (requestError) {
+      setError(requestError.response?.data?.error || 'Đăng nhập bằng Google thất bại.');
     } finally {
       setSubmitting(false);
     }
@@ -59,9 +74,15 @@ function LoginPage() {
                 className="w-full rounded-xl border border-slate-300 px-3 py-2.5 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
               />
             </label>
-            <label className="block space-y-1.5 text-sm font-medium text-slate-700">
-              Mật khẩu
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-sm font-medium text-slate-700">
+                <label htmlFor="login-password">Mật khẩu</label>
+                <Link to="/forgot-password" className="text-xs font-semibold text-indigo-600 hover:text-indigo-700">
+                  Quên mật khẩu?
+                </Link>
+              </div>
               <input
+                id="login-password"
                 type="password"
                 autoComplete="current-password"
                 required
@@ -69,7 +90,7 @@ function LoginPage() {
                 onChange={(event) => setPassword(event.target.value)}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2.5 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
               />
-            </label>
+            </div>
             {error && <p className="text-sm text-rose-600" role="alert">{error}</p>}
             <button
               type="submit"
@@ -79,6 +100,21 @@ function LoginPage() {
               {submitting ? 'Đang đăng nhập...' : 'Đăng nhập'}
             </button>
           </form>
+
+          <div className="my-5 flex items-center gap-3 text-xs text-slate-400">
+            <span className="h-px flex-1 bg-slate-200" />
+            <span>HOẶC</span>
+            <span className="h-px flex-1 bg-slate-200" />
+          </div>
+
+          <div className="flex justify-center">
+            <GoogleLogin
+              onSuccess={handleGoogleSuccess}
+              onError={() => setError('Không thể kết nối với tài khoản Google.')}
+              text="signin_with"
+              shape="pill"
+            />
+          </div>
 
           <p className="mt-6 text-center text-sm text-slate-600">
             Chưa có tài khoản khách hàng?{' '}
